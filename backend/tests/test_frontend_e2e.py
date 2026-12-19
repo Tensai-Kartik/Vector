@@ -636,3 +636,61 @@ def test_deployment_config_cors_health_and_bundle_secret_scan(e2e_stack):
     assert root_vercel["outputDirectory"] == "frontend/dist"
     assert any(r.get("destination") == "/index.html" for r in root_vercel.get("rewrites", []))
     assert any(r.get("destination") == "/index.html" for r in fe_vercel.get("rewrites", []))
+
+
+def test_frontend_e2e_guardrail_rejection_inspector_accuracy(e2e_stack):
+    """Verify UI sends demo_mode=true for procurement and ActionInspector marks failed SSRF/allowlist check with ✗."""
+    httpx.post(f"{e2e_stack['fixture_url']}/fixture/reset", timeout=2.0)
+
+    captured_payloads: List[Dict[str, Any]] = []
+    orig_create_plan = orch_mod.MockPlanner.create_plan
+
+    async def blocked_domain_plan(self_planner, task: str, *args, **kwargs):
+        if "e2e_ssrf_reject" in (task or "").lower():
+            return ActionPlan(
+                task=task,
+                reasoning="Attempt blocked SSRF navigation to verify ActionInspector shows failure icon.",
+                allowed_domains=["api.github.com"],
+                steps=[
+                    ActionStep(
+                        step_id="step_blocked_nav",
+                        action_type="navigate",
+                        intent="Attempt disallowed metadata navigation",
+                        input_value="http://169.254.169.254/latest/meta-data/",
+                        verification_method="url_match",
+                        verification_target="meta-data",
+                    )
+                ],
+            )
+        return await orig_create_plan(self_planner, task, *args, **kwargs)
+
+    orch_mod.MockPlanner.create_plan = blocked_domain_plan
+    try:
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page(viewport={"width": 1440, "height": 960})
+            page.on(
+                "request",
+                lambda req: captured_payloads.append(req.post_data_json)
+                if req.method == "POST" and req.url.endswith("/api/missions") and req.post_data_json
+                else None,
+            )
+
+            page.goto(e2e_stack["frontend_url"], wait_until="networkidle")
+
+            # Verify CommandDeck automatically activates demo_mode for synthetic procurement prompt on desktop
+            # and completes end-to-end against 127.0.0.1:$PORT/demo/form
+            _submit_mission_ui(page, "Fill procurement requisition form and submit")
+            page.get_by_text("VERIFIED OUTCOME", exact=False).wait_for(state="visible", timeout=25000)
+            assert any(p_item.get("demo_mode") is True for p_item in captured_payloads)
+
+            # Submit guardrail rejection check and verify ActionInspector shows ✗ on Domain & SSRF Safe
+            _submit_mission_ui(page, "e2e_ssrf_reject")
+            page.get_by_text("GATE REJECTED", exact=True).wait_for(state="visible", timeout=20000)
+            page.get_by_text("step_blocked_nav", exact=False).first.click()
+
+            domain_row = page.locator("div.flex.items-center.gap-1", has_text="Domain & SSRF Safe").first
+            assert "✗" in domain_row.inner_text(), f"Expected ✗ on rejected Domain & SSRF Safe row, got: {domain_row.inner_text()}"
+            browser.close()
+    finally:
+        orch_mod.MockPlanner.create_plan = orig_create_plan

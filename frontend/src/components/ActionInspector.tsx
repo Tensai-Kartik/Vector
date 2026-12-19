@@ -24,6 +24,18 @@ export const ActionInspector: React.FC<ActionInspectorProps> = ({ step }) => {
   const isCompleted = step.status === 'completed';
   const isFailed = step.status === 'failed';
   const isRejected = step.status === 'rejected';
+  const isPending = step.status === 'pending' && !step.validation_message;
+  const rejectionLower = (step.validation_message || '').toLowerCase();
+  const domainFailed = Boolean(rejectionLower) && /(allowlist|private network|ssrf|url|domain|redirect)/.test(rejectionLower);
+  const targetFailed = Boolean(rejectionLower) && /(unique|multiple|ambiguous|exist|missing|locator|selector|target)/.test(rejectionLower);
+  const domFailed = Boolean(rejectionLower) && /(visible|disabled|active|obstructed|hidden|interact)/.test(rejectionLower);
+  const injectionFailed = Boolean(rejectionLower) && /(injection|override|sanitize|dangerous os command|unsupported http method)/.test(rejectionLower);
+
+  const renderCheckIcon = (failed: boolean) => {
+    if (failed) return <span className="text-rose-400">✗</span>;
+    if (isPending) return <span className="text-slate-500">•</span>;
+    return <span className="text-emerald-400">✓</span>;
+  };
 
   return (
     <div className="bg-[#0b0f17] border border-white/10 rounded-2xl flex flex-col h-[340px] overflow-hidden shadow-2xl">
@@ -82,28 +94,32 @@ export const ActionInspector: React.FC<ActionInspectorProps> = ({ step }) => {
                     <ShieldCheck className="w-3 h-3 text-[#d4ff00]" />
                     PRE-EXECUTION GUARDRAILS
                   </span>
-                  <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${step.validation_message ? 'bg-rose-950 text-rose-400 border border-rose-800' : 'bg-emerald-950 text-emerald-400 border border-emerald-800'
+                  <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${step.validation_message
+                    ? 'bg-rose-950 text-rose-400 border border-rose-800'
+                    : isPending
+                      ? 'bg-slate-900 text-slate-400 border border-slate-700'
+                      : 'bg-emerald-950 text-emerald-400 border border-emerald-800'
                     }`}>
-                    {step.validation_message ? 'GATE REJECTED' : 'PASSED'}
+                    {step.validation_message ? 'GATE REJECTED' : isPending ? 'PENDING' : 'PASSED'}
                   </span>
                 </div>
 
                   <div className="grid grid-cols-1 min-[380px]:grid-cols-2 gap-1.5 text-[10px] text-slate-300 pt-1">
                     <div className="flex items-center gap-1">
-                      <span className="text-emerald-400">✓</span>
-                      <span>Domain & SSRF Safe</span>
+                      {renderCheckIcon(domainFailed)}
+                      <span className={domainFailed ? 'text-rose-300' : ''}>Domain & SSRF Safe</span>
                     </div>
                     <div className="flex items-center gap-1">
-                      <span className="text-emerald-400">✓</span>
-                      <span>Target Unique / Scoped</span>
+                      {renderCheckIcon(targetFailed)}
+                      <span className={targetFailed ? 'text-rose-300' : ''}>Target Unique / Scoped</span>
                     </div>
                     <div className="flex items-center gap-1">
-                      <span className="text-emerald-400">✓</span>
-                      <span>DOM Element Active</span>
+                      {renderCheckIcon(domFailed)}
+                      <span className={domFailed ? 'text-rose-300' : ''}>DOM Element Active</span>
                     </div>
                     <div className="flex items-center gap-1">
-                      <span className="text-emerald-400">✓</span>
-                      <span>Injection Sanitized</span>
+                      {renderCheckIcon(injectionFailed)}
+                      <span className={injectionFailed ? 'text-rose-300' : ''}>Injection Sanitized</span>
                     </div>
                   </div>
 

@@ -68,7 +68,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
     if (!task.trim()) return;
 
     const isSyntheticDemo = /invoice|procurement|requisition|fleet|phantom|injection|sandbox|synthetic/i.test(task);
-    const effectiveDemoMode = isSyntheticDemo && demoMode;
+    const effectiveDemoMode = isSyntheticDemo || demoMode;
 
     onStartMission({
       task: task.trim(),

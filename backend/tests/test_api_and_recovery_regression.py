@@ -779,3 +779,39 @@ def test_http_date_retry_after_and_websocket_event_contract(reg_env, monkeypatch
     for r in received:
         for key in ("id", "mission_id", "step_id", "event_type", "category", "message", "details", "timestamp"):
             assert key in r
+
+
+@pytest.mark.asyncio
+async def test_mock_planner_demo_uses_dynamic_port_and_respects_strict_allowlist(monkeypatch):
+    from app.planner.mock_planner import MockPlanner
+
+    monkeypatch.setattr(settings, "PORT", 10421)
+    planner = MockPlanner()
+
+    # Even with demo_mode=False and wildcard allowlist (as on Render), built-in procurement plan
+    # must target 127.0.0.1:$PORT (never hardcoded localhost:8000) and include 127.0.0.1.
+    plan = await planner.create_plan(
+        "Fill procurement requisition form and submit",
+        allowed_domains=["*"],
+        demo_mode=False,
+    )
+    assert plan.steps[0].input_value == "http://127.0.0.1:10421/demo/form"
+    assert "127.0.0.1" in plan.allowed_domains
+    res = await SafetyGate.validate_action(
+        plan.steps[0], page=None, allowed_domains=plan.allowed_domains, demo_mode=False
+    )
+    assert res.can_proceed is True
+
+    # Strict custom allowlists without '*' or loopback must still reject 127.0.0.1.
+    strict_plan = await planner.create_plan(
+        "Fill procurement requisition form and submit",
+        allowed_domains=["example.com"],
+        demo_mode=False,
+    )
+    assert strict_plan.allowed_domains == ["example.com"]
+    strict_res = await SafetyGate.validate_action(
+        strict_plan.steps[0], page=None, allowed_domains=strict_plan.allowed_domains, demo_mode=False
+    )
+    assert strict_res.can_proceed is False
+    assert strict_res.verdict == "rejected"
+    assert "allowlist" in (strict_res.rejection_reason or "").lower()

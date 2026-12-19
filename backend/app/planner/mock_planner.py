@@ -33,14 +33,19 @@ class MockPlanner(BasePlanner):
         norm_task = re.sub(r"\bunncecsarry\b|\bunnecessary\b|\bunecessary\b", "unnecessary", norm_task, flags=re.IGNORECASE)
         norm_task = re.sub(r"\bproceses\b|\bprocessess\b", "processes", norm_task, flags=re.IGNORECASE)
         t_lower = norm_task.lower()
-        base_url = f"http://127.0.0.1:{settings.PORT}" if demo_mode else "http://localhost:8000"
+        base_url = f"http://127.0.0.1:{settings.PORT}"
+        demo_allowed_domains = (
+            list(dict.fromkeys([*(allowed_domains or []), "127.0.0.1", "localhost"]))
+            if (not allowed_domains or "*" in allowed_domains or "127.0.0.1" in allowed_domains or "localhost" in allowed_domains)
+            else allowed_domains
+        )
 
         # Scenario 1: Invoice Download
         if "invoice" in t_lower and ("download" in t_lower or "latest" in t_lower or "find" in t_lower):
             return ActionPlan(
                 task=task,
                 reasoning="Navigate to invoices portal, locate the newest invoice record INV-2026-004, inspect its detail view, and initiate verified file download.",
-                allowed_domains=allowed_domains or ["127.0.0.1", "localhost"],
+                allowed_domains=demo_allowed_domains,
                 steps=[
                     ActionStep(
                         step_id="step_1",
@@ -81,7 +86,7 @@ class MockPlanner(BasePlanner):
             return ActionPlan(
                 task=task,
                 reasoning="Navigate to procurement requisition form, fill vendor and amount fields, certify compliance, request approval, and submit.",
-                allowed_domains=allowed_domains or ["127.0.0.1", "localhost"],
+                allowed_domains=demo_allowed_domains,
                 steps=[
                     ActionStep(
                         step_id="step_1",
@@ -162,7 +167,7 @@ class MockPlanner(BasePlanner):
             return ActionPlan(
                 task=task,
                 reasoning="Navigate to infrastructure fleet records, extract table data into structured JSON, and produce an export artifact.",
-                allowed_domains=allowed_domains or ["127.0.0.1", "localhost"],
+                allowed_domains=demo_allowed_domains,
                 steps=[
                     ActionStep(
                         step_id="step_1",
@@ -209,7 +214,7 @@ class MockPlanner(BasePlanner):
             return ActionPlan(
                 task=task,
                 reasoning="Navigate to edge cases page and wait for asynchronous delayed action button.",
-                allowed_domains=allowed_domains or ["127.0.0.1", "localhost"],
+                allowed_domains=demo_allowed_domains,
                 steps=[
                     ActionStep(
                         step_id="step_1",
@@ -244,7 +249,7 @@ class MockPlanner(BasePlanner):
             return ActionPlan(
                 task=task,
                 reasoning="Attempt interaction with a non-existent element to test pre-execution safety gate rejection.",
-                allowed_domains=allowed_domains or ["127.0.0.1", "localhost"],
+                allowed_domains=demo_allowed_domains,
                 steps=[
                     ActionStep(
                         step_id="step_1",
@@ -761,7 +766,7 @@ class MockPlanner(BasePlanner):
         return ActionPlan(
             task=task,
             reasoning="Navigate to sandbox target and inspect environment.",
-            allowed_domains=allowed_domains or ["127.0.0.1", "localhost"],
+            allowed_domains=demo_allowed_domains,
             steps=[
                 ActionStep(
                     step_id="step_1",
