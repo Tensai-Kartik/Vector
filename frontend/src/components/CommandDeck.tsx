@@ -57,6 +57,7 @@ export const CommandDeck: React.FC<CommandDeckProps> = ({
 
   const isRunning =
     missionStatus === 'running' ||
+    missionStatus === 'retrying' ||
     missionStatus === 'planning' ||
     missionStatus === 'inspecting' ||
     missionStatus === 'awaiting_approval' ||

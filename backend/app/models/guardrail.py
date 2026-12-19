@@ -20,3 +20,4 @@ class ValidationResult(BaseModel):
     url_allowed: Optional[bool] = None
     requires_approval: bool = False
     requires_replanning: bool = False
+    ambiguity_detected: bool = False

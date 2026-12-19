@@ -1,0 +1,120 @@
+{
+  "audit_date": "2026-12-18",
+  "audit_type": "independent_post_fix_verification",
+  "repository": "VECTOR",
+  "environment": {
+    "os": "win32",
+    "python_version": "3.12.10",
+    "pytest_version": "9.2.0",
+    "pytest_asyncio_version": "1.5.0",
+    "playwright_version": "1.63.0",
+    "browser": "chromium-1243 (headless=True)",
+    "gemini_api_key_configured": false,
+    "github_token_configured": false,
+    "frontend_node_modules_installed": true,
+    "npm_audit_vulnerabilities": 0,
+    "vite_version": "6.4.6"
+  },
+  "test_execution_summary": {
+    "regression_suite": {
+      "command": "python -m pytest backend/tests/test_api_and_recovery_regression.py -v",
+      "collected": 9,
+      "passed": 9,
+      "failed": 0,
+      "skipped": 0,
+      "duration_seconds": 60.32
+    },
+    "benchmark_suite_standalone": {
+      "command": "python -m pytest backend/tests/test_performance_benchmark.py -v -s",
+      "collected": 4,
+      "passed": 4,
+      "failed": 0,
+      "skipped": 0,
+      "duration_seconds": 125.70
+    },
+    "frontend_e2e_suite": {
+      "command": "python -m pytest backend/tests/test_frontend_e2e.py -v -s",
+      "collected": 5,
+      "passed": 5,
+      "failed": 0,
+      "skipped": 0,
+      "duration_seconds": 26.85
+    },
+    "combined_full_suite": {
+      "command": "python -m pytest backend/tests -v",
+      "collected": 84,
+      "passed": 80,
+      "failed": 0,
+      "skipped": 4,
+      "skipped_reason": "test_live_scenarios.py requires active server at http://127.0.0.1:8000",
+      "duration_seconds": 198.30
+    }
+  },
+  "metrics": {
+    "distinct_tested_actions": {
+      "declared_count": 13,
+      "implemented_count": 13,
+      "distinct_tested_count": 13,
+      "real_browser_api_orchestrator_count": 11,
+      "controlled_fixture_actions": ["launch_app", "system_command"],
+      "unimplemented_verification_methods": ["explicit_signal"]
+    },
+    "e2e_benchmark": {
+      "suite": "test_e2e_task_success_benchmark",
+      "all_expectations_passed": {"numerator": 14, "denominator": 14, "percentage": 100.0},
+      "completed_positive_tasks": {"numerator": 12, "denominator": 12, "percentage": 100.0, "ids": ["T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08", "T10", "T12", "T13", "T14"]},
+      "operational_tasks_incl_clarification": {"numerator": 13, "denominator": 13, "percentage": 100.0, "ids": ["T01", "T02", "T03", "T04", "T05", "T06", "T07", "T08", "T09", "T10", "T12", "T13", "T14"]},
+      "negative_guardrail_rejection": {"numerator": 1, "denominator": 1, "percentage": 100.0, "ids": ["T11"]},
+      "first_attempt_operational_success": {"numerator": 11, "denominator": 13, "percentage": 84.62},
+      "first_attempt_all_14_expectations": {"numerator": 12, "denominator": 14, "percentage": 85.71},
+      "excluded_invalid_inputs": 1,
+      "excluded_infrastructure_errors": 1
+    },
+    "recovery_metrics_deduplicated": {
+      "audit_correction_note": "Previous 7/9 figure double-counted T12/REC-01 (/bench/stale-locator) and T13/REC-03 (/bench/flaky).",
+      "benchmark_recovery_suite": {
+        "numerator": 3,
+        "denominator": 5,
+        "percentage": 60.0,
+        "excluded_captcha_halted": 1,
+        "cases": [
+          {"id": "REC-01", "mechanism": "step_level_dom_refresh", "recovered": true, "retry_count": 1, "replanning_count": 0},
+          {"id": "REC-02", "mechanism": "adaptive_replanning", "recovered": true, "retry_count": 0, "replanning_count": 1},
+          {"id": "REC-03", "mechanism": "step_level_retry", "recovered": true, "retry_count": 1, "replanning_count": 0},
+          {"id": "REC-04", "mechanism": "adaptive_replanning", "recovered": false, "retry_count": 0, "replanning_count": 1},
+          {"id": "REC-05", "mechanism": "adaptive_replanning", "recovered": false, "retry_count": 0, "replanning_count": 1},
+          {"id": "REC-06", "mechanism": "captcha_halt", "entered_recovery": false, "recovered": false}
+        ]
+      },
+      "step_level_retry_unique_scenarios": {
+        "numerator": 5,
+        "denominator": 7,
+        "percentage": 71.43,
+        "recoverable_only": {"numerator": 5, "denominator": 5, "percentage": 100.0},
+        "intentional_exhaustion": 2,
+        "unique_scenario_ids": ["T12/REC-01", "T13/REC-03", "m_stale", "s429", "s503", "sexhaust", "sto"]
+      },
+      "adaptive_replanning_unique_scenarios": {
+        "numerator": 2,
+        "denominator": 5,
+        "percentage": 40.0,
+        "unique_scenario_ids": ["REC-02", "REC-04", "REC-05", "m_nav", "m_gone"]
+      }
+    }
+  },
+  "defects_found_and_fixed_in_audit": [
+    "SSRF bypasses in SafetyGate.is_url_allowed for IPv4-mapped IPv6 (::ffff:169.254.169.254), unspecified IPs (0.0.0.0, ::), decimal/hex/octal IPs, userinfo (@), and empty URLs.",
+    "Browser 302 redirect SSRF in PlaywrightExecutor.navigate fixed via route.fetch(max_redirects=0) pre-connect guard.",
+    "Silent duplicate click fallback in PlaywrightExecutor.click on non-idempotent actions.",
+    "Unredacted secret query parameters and JSON input_value headers in plan_json and mission_events.",
+    "Stale-locator recovery ignoring retry_policy=0 and replanning retaining prior approval_granted for new high-risk steps.",
+    "HTTP-date Retry-After header parsing missing in _parse_retry_after.",
+    "Frontend App.tsx updated with full recovery WS handlers, replay deduplication, mission isolation, and bounded auto-reconnect in MissionSocketClient; duplicate case 'retrying' fixed in MissionGraph.tsx; npm advisories patched to 0 vulnerabilities."
+  ],
+  "limitations": [
+    "Live Render/Vercel cloud deployments not probed remotely (all frontend/backend E2E checks verified locally).",
+    "GEMINI_API_KEY unset; adaptive replanning used deterministic stub over real DOMInspector/PlaywrightExecutor/OutcomeVerifier.",
+    "demo_site/server.py references external https://cdn.tailwindcss.com which caused 1 transient T03 timeout in task-287.",
+    "test_live_scenarios.py (4 tests) skipped when no live server runs on 127.0.0.1:8000."
+  ]
+}

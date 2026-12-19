@@ -38,11 +38,18 @@ EventType = Literal[
     "step_validated",
     "step_rejected",
     "api_route_selected",
+    "api_action_started",
+    "api_action_completed",
+    "api_action_failed",
     "browser_action_started",
     "browser_action_completed",
     "verification_passed",
     "verification_failed",
+    "failure_classified",
+    "retry_decision",
     "retry_started",
+    "recovery_succeeded",
+    "recovery_exhausted",
     "replanning_occurred",
     "planner_fallback",
     "approval_requested",
@@ -78,6 +85,8 @@ class MissionStepState(BaseModel):
     verification_status: Optional[str] = None
     verification_evidence: Optional[Dict[str, Any]] = None
     retry_count: int = 0
+    failure_classification: Optional[str] = None
+    original_locator_value: Optional[str] = None
     start_time: Optional[datetime] = None
     end_time: Optional[datetime] = None
     error_message: Optional[str] = None

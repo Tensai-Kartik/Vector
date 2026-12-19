@@ -1,5 +1,5 @@
 import React from 'react';
-import { ShieldCheck, Download, FileText, ArrowDownToLine, Database, Clock } from 'lucide-react';
+import { Download, ArrowDownToLine, Database } from 'lucide-react';
 import { ExecutionReport, ArtifactMetadata } from '../types';
 
 interface AuditReportProps {

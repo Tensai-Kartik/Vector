@@ -31,6 +31,7 @@ export const Header: React.FC<HeaderProps> = ({
 
   const isMissionActive =
     missionStatus === 'running' ||
+    missionStatus === 'retrying' ||
     missionStatus === 'planning' ||
     missionStatus === 'inspecting' ||
     missionStatus === 'awaiting_approval' ||
@@ -39,7 +40,7 @@ export const Header: React.FC<HeaderProps> = ({
   const statusDotColor =
     missionStatus === 'running'
       ? 'bg-[#d4ff00] animate-ping'
-      : missionStatus === 'awaiting_approval'
+      : missionStatus === 'awaiting_approval' || missionStatus === 'retrying'
         ? 'bg-amber-400 animate-pulse'
         : missionStatus === 'completed'
           ? 'bg-emerald-400'

@@ -60,6 +60,15 @@ export const ActionInspector: React.FC<ActionInspectorProps> = ({ step }) => {
               <div className="text-xs font-sans font-medium text-slate-100">{step.intent}</div>
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[10px] pt-1 text-slate-400">
                   <span>ACTION: <span className="text-cyan-400 font-bold">{step.action_type}</span></span>
+                  {step.execution_method && (
+                    <span>ADAPTER: <span className="text-slate-200 uppercase">{step.execution_method}</span></span>
+                  )}
+                  {step.retry_count > 0 && (
+                    <span>RETRIES: <span className="text-amber-300 font-bold">{step.retry_count}</span></span>
+                  )}
+                  {step.failure_classification && (
+                    <span>FAILURE: <span className="text-amber-300">{step.failure_classification}</span></span>
+                  )}
                   {step.target_locator_value && (
               <span className="truncate max-w-full sm:max-w-[240px]">TARGET: <span className="text-slate-200 select-all">{step.target_locator_value}</span></span>
                   )}

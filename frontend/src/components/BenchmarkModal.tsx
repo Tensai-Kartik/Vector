@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { X, ShieldCheck, Play, CheckCircle2, XCircle, Clock, BarChart2 } from 'lucide-react';
+import { X, Play, CheckCircle2, XCircle, BarChart2 } from 'lucide-react';
 import { api } from '../services/api';
 import { BenchmarkSuiteResult } from '../types';
 

@@ -29,6 +29,7 @@ const CustomStepNode = ({ data }: any) => {
     switch (status) {
       case 'running':
       case 'validating':
+      case 'retrying':
         return 'border-[#d4ff00] bg-[#0c121d] shadow-lg shadow-[#d4ff00]/10';
       case 'completed':
         return 'border-emerald-500/50 bg-[#091512]';
@@ -49,6 +50,8 @@ const CustomStepNode = ({ data }: any) => {
       case 'running':
       case 'validating':
         return <span className="text-[9px] font-mono px-1.5 py-0.5 rounded-md bg-[#d4ff00] text-black font-bold animate-pulse">ACTIVE</span>;
+      case 'retrying':
+        return <span className="text-[9px] font-mono px-1.5 py-0.5 rounded-md bg-amber-500/20 text-amber-300 font-semibold animate-pulse">RETRYING</span>;
       case 'completed':
         return <span className="text-[9px] font-mono px-1.5 py-0.5 rounded-md bg-emerald-500/20 text-emerald-400 font-semibold flex items-center gap-1"><CheckCircle2 className="w-2.5 h-2.5" /> VERIFIED</span>;
       case 'rejected':

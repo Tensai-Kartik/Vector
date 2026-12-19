@@ -465,6 +465,16 @@ class PlaywrightExecutor:
         Executes a single typed action step with pre-execution safety gating,
         real-time inspection, action execution, and post-execution verification.
         """
+        if step.action_type == "api_operation":
+            from app.adapters.router import ExecutionRouter
+            return await ExecutionRouter.execute_api_step(
+                step=step,
+                allowed_domains=allowed_domains,
+                demo_mode=demo_mode,
+                approval_granted=approval_granted,
+                require_approval_for_high_risk=require_approval_for_high_risk,
+            )
+
         if not self.page:
             await self.initialize()
 
@@ -491,15 +501,22 @@ class PlaywrightExecutor:
                     except Exception:
                         gate = {}
             is_captcha = bool(gate.get("blocked"))
+            err_msg = (gate.get("reason") if is_captcha else None) or validation.rejection_reason or "Safety gate rejected action."
             return {
                 "success": False,
                 "status": "rejected" if not validation.requires_approval else "awaiting_approval",
                 "validation": validation.model_dump(),
-                "error": (gate.get("reason") if is_captcha else None) or validation.rejection_reason or "Safety gate rejected action.",
+                "error": err_msg,
                 "requires_approval": validation.requires_approval,
                 "requires_replanning": validation.requires_replanning,
+                "ambiguity_detected": validation.ambiguity_detected,
                 "captcha_blocked": is_captcha,
                 "anti_bot_gate": gate,
+                "failure_classification": RecoveryEngine.classify_failure(
+                    step,
+                    err_msg,
+                    ambiguity_detected=validation.ambiguity_detected,
+                ),
             }
 
         # 2. Execute Typed Action
@@ -512,15 +529,103 @@ class PlaywrightExecutor:
                 dest_url = step.input_value or ""
                 timeout = step.timeout_ms or 12000
                 self._is_navigating = True
-                try:
-                    await self.page.goto(dest_url, timeout=min(timeout, 10000), wait_until="domcontentloaded")
-                except Exception:
+                nav_response = None
+                nav_error: Optional[Exception] = None
+                blocked_redirect_url: Optional[str] = None
+
+                async def _nav_redirect_guard(route, request):
+                    nonlocal blocked_redirect_url
+                    from urllib.parse import urljoin
+                    req_url = request.url or ""
+                    if request.is_navigation_request() and req_url.startswith(("http://", "https://")):
+                        if not SafetyGate.is_url_allowed(req_url, allowed_domains, demo_mode=demo_mode):
+                            blocked_redirect_url = SafetyGate.redact_url(req_url)
+                            try:
+                                await route.abort("blockedbyclient")
+                            except Exception:
+                                pass
+                            return
+                        try:
+                            resp = await route.fetch(max_redirects=0)
+                        except Exception:
+                            try:
+                                await route.continue_()
+                            except Exception:
+                                pass
+                            return
+                        if resp.status in (301, 302, 303, 307, 308):
+                            loc = resp.headers.get("location") if resp.headers else None
+                            if loc:
+                                next_url = urljoin(req_url, loc)
+                                if not SafetyGate.is_url_allowed(next_url, allowed_domains, demo_mode=demo_mode):
+                                    blocked_redirect_url = SafetyGate.redact_url(next_url)
+                                    try:
+                                        await route.abort("blockedbyclient")
+                                    except Exception:
+                                        pass
+                                    return
+                        try:
+                            await route.fulfill(response=resp)
+                        except Exception:
+                            pass
+                        return
                     try:
-                        await self.page.goto(dest_url, timeout=6000, wait_until="commit")
+                        await route.continue_()
                     except Exception:
                         pass
+
+                try:
+                    await self.page.route("**/*", _nav_redirect_guard)
+                    try:
+                        nav_response = await self.page.goto(dest_url, timeout=min(timeout, 10000), wait_until="domcontentloaded")
+                    except Exception as first_err:
+                        nav_error = first_err
+                        if blocked_redirect_url is None:
+                            try:
+                                nav_response = await self.page.goto(dest_url, timeout=6000, wait_until="commit")
+                                nav_error = None
+                            except Exception as second_err:
+                                nav_error = second_err
                 finally:
                     self._is_navigating = False
+                    try:
+                        await self.page.unroute("**/*", _nav_redirect_guard)
+                    except Exception:
+                        pass
+
+                if blocked_redirect_url is not None:
+                    try:
+                        await self.page.goto("about:blank", timeout=2000)
+                    except Exception:
+                        pass
+                    self._is_executing_step = False
+                    return {
+                        "success": False,
+                        "status": "rejected",
+                        "validation": validation.model_dump(),
+                        "failure_classification": "permission_denied",
+                        "error": f"Redirect destination '{blocked_redirect_url}' violates domain allowlist or SSRF policy.",
+                    }
+
+                if nav_error is not None and nav_response is None:
+                    raise nav_error
+
+                # Post-redirect SSRF & domain allowlist enforcement
+                landed_url = self.page.url or ""
+                if landed_url and landed_url != "about:blank" and not SafetyGate.is_url_allowed(landed_url, allowed_domains, demo_mode=demo_mode):
+                    safe_landed = SafetyGate.redact_url(landed_url)
+                    try:
+                        await self.page.goto("about:blank", timeout=2000)
+                    except Exception:
+                        pass
+                    self._is_executing_step = False
+                    return {
+                        "success": False,
+                        "status": "rejected",
+                        "validation": validation.model_dump(),
+                        "failure_classification": "permission_denied",
+                        "error": f"Post-redirect navigation destination '{safe_landed}' violates domain allowlist or SSRF policy.",
+                    }
 
                 try:
                     if not self.headless:
@@ -534,7 +639,29 @@ class PlaywrightExecutor:
                 if not dest_url.startswith("file://"):
                     await self._wait_for_meaningful_paint(max_ms=3000)
 
-                step_result = {"success": True, "final_url": self.page.url}
+                http_status = nav_response.status if nav_response else None
+                retry_after_sec: Optional[float] = None
+                if nav_response and nav_response.headers:
+                    from app.adapters.github_adapter import _parse_retry_after
+                    retry_after_sec = _parse_retry_after(nav_response.headers)
+
+                if http_status is not None and http_status >= 400:
+                    safe_dest = SafetyGate.redact_url(dest_url)
+                    err_msg = f"HTTP {http_status} error navigating to {safe_dest}"
+                    step_result = {
+                        "success": False,
+                        "final_url": SafetyGate.redact_url(self.page.url),
+                        "http_status": http_status,
+                        "retry_after_seconds": retry_after_sec,
+                        "error": err_msg,
+                        "failure_classification": RecoveryEngine.classify_failure(step, err_msg, status_code=http_status),
+                    }
+                else:
+                    step_result = {
+                        "success": True,
+                        "final_url": self.page.url,
+                        "http_status": http_status,
+                    }
 
             elif step.action_type == "request_approval":
                 step_result = {"success": True, "approved": True}
@@ -633,6 +760,16 @@ class PlaywrightExecutor:
                             finally:
                                 self._is_navigating = False
                         elif href and href.startswith("http"):
+                            if not SafetyGate.is_url_allowed(href, allowed_domains, demo_mode=demo_mode):
+                                safe_href = SafetyGate.redact_url(href)
+                                self._is_executing_step = False
+                                return {
+                                    "success": False,
+                                    "status": "rejected",
+                                    "validation": validation.model_dump(),
+                                    "failure_classification": "permission_denied",
+                                    "error": f"Link destination '{safe_href}' violates domain allowlist or SSRF policy.",
+                                }
                             self._is_navigating = True
                             try:
                                 await self.page.goto(
@@ -650,13 +787,13 @@ class PlaywrightExecutor:
                                 pass
                             await locator.click(timeout=step.timeout_ms or 5000)
                     except Exception:
+                        is_idem, _ = RecoveryEngine.is_idempotent_step(step)
+                        if not is_idem:
+                            raise
                         try:
                             await locator.click(timeout=step.timeout_ms or 6000)
                         except Exception:
-                            try:
-                                await locator.dispatch_event("click")
-                            except Exception:
-                                pass
+                            await locator.dispatch_event("click")
 
                 await self.page.wait_for_timeout(300)
                 await self._dismiss_popups_and_consent()
@@ -833,12 +970,14 @@ class PlaywrightExecutor:
             self._is_executing_step = False
             error_text = str(e)
             fail_class = RecoveryEngine.classify_failure(step, error_text)
+            is_idem, _ = RecoveryEngine.is_idempotent_step(step)
             return {
                 "success": False,
                 "status": "failed",
                 "validation": validation.model_dump(),
                 "failure_classification": fail_class,
-                "error": error_text
+                "outcome_uncertain": (not is_idem) and (fail_class in ("element_not_ready", "transient_network", "stale_context")),
+                "error": error_text,
             }
         except BaseException:
             self._is_executing_step = False
@@ -856,7 +995,18 @@ class PlaywrightExecutor:
             self._is_executing_step = False
 
         v_passed = verification.get("verified", False)
-        v_error = verification.get("error") if not v_passed else None
+        v_error = (
+            (step_result.get("error") or verification.get("error"))
+            if not v_passed
+            else None
+        )
+        fail_class = None
+        if not v_passed:
+            fail_class = step_result.get("failure_classification") or RecoveryEngine.classify_failure(
+                step,
+                v_error or "",
+                status_code=step_result.get("http_status"),
+            )
 
         return {
             "success": v_passed,
@@ -864,6 +1014,9 @@ class PlaywrightExecutor:
             "validation": validation.model_dump(),
             "verification": verification,
             "result_data": step_result,
+            "http_status": step_result.get("http_status"),
+            "retry_after_seconds": step_result.get("retry_after_seconds"),
+            "failure_classification": fail_class,
             "artifact_path": str(artifact_path) if artifact_path else None,
             "error": v_error
         }

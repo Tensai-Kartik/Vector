@@ -434,7 +434,8 @@ class MockPlanner(BasePlanner):
                         timeout_ms=12000,
                         expected_postconditions="Video watch player is launched",
                         verification_method="url_match",
-                        verification_target="watch?v=, /shorts/, youtube.com/watch, youtube.com/shorts"
+                        verification_target="watch?v=, /shorts/, youtube.com/watch, youtube.com/shorts",
+                        metadata={"allow_first_visible": True}
                     ),
                     ActionStep(
                         step_id="step_4",

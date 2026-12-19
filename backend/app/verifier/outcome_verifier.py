@@ -38,6 +38,16 @@ class OutcomeVerifier:
                 }
 
         if method == "none":
+            if execution_result and execution_result.get("success") is False:
+                return {
+                    "verified": False,
+                    "strategy": "none",
+                    "error": execution_result.get("error") or "Action execution reported failure.",
+                    "evidence": {
+                        "http_status": execution_result.get("http_status"),
+                        "error": execution_result.get("error"),
+                    },
+                }
             return {
                 "verified": True,
                 "strategy": "none",
@@ -48,6 +58,17 @@ class OutcomeVerifier:
         if method == "url_match":
             if not page:
                 return {"verified": False, "strategy": "url_match", "error": "No page session active."}
+            if execution_result and execution_result.get("success") is False and execution_result.get("http_status", 0) >= 400:
+                return {
+                    "verified": False,
+                    "strategy": "url_match",
+                    "error": execution_result.get("error") or f"HTTP {execution_result.get('http_status')} error response.",
+                    "evidence": {
+                        "expected_pattern": target,
+                        "observed_url": page.url,
+                        "http_status": execution_result.get("http_status"),
+                    },
+                }
             current_url = page.url
             if target:
                 targets = [t.strip().lower() for t in target.split(",") if t.strip()]
@@ -244,14 +265,35 @@ class OutcomeVerifier:
 
         # 6. API status verification
         if method == "api_status":
-            api_ok = bool(execution_result and execution_result.get("success", False))
+            res_dict = execution_result or {}
+            status_code = res_dict.get("status_code")
+            api_ok = bool(res_dict.get("success", False))
+            if status_code is not None and target:
+                expected_codes = [t.strip() for t in target.split(",") if t.strip()]
+                if expected_codes and all(c.isdigit() for c in expected_codes):
+                    api_ok = api_ok and (str(status_code) in expected_codes)
+            elif status_code is not None:
+                api_ok = api_ok and (200 <= int(status_code) < 300)
+
+            sanitized_details = {
+                k: v for k, v in res_dict.items()
+                if k != "headers"
+            }
+            if "headers" in res_dict:
+                from app.guardrails.safety_gate import SafetyGate
+                sanitized_details["headers"] = SafetyGate.redact_headers(res_dict.get("headers"))
+
             return {
                 "verified": api_ok,
                 "strategy": "api_status",
+                "error": None if api_ok else (res_dict.get("error") or f"API verification failed (status_code={status_code})."),
                 "evidence": {
                     "api_success": api_ok,
-                    "details": execution_result
-                }
+                    "status_code": status_code,
+                    "method": res_dict.get("method"),
+                    "url": res_dict.get("url"),
+                    "details": sanitized_details,
+                },
             }
 
         # 7. App launched verification

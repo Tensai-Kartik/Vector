@@ -57,6 +57,8 @@ export interface MissionStepState {
   verification_status?: string;
   verification_evidence?: Record<string, any>;
   retry_count: number;
+  failure_classification?: string;
+  original_locator_value?: string;
   start_time?: string;
   end_time?: string;
   error_message?: string;

@@ -79,7 +79,7 @@ flowchart TD
 
 ### 🛡️ Multi-Layer Pre-Execution Safety Guardrails
 - **Domain Allowlisting & SSRF Protection**: Restricts network access to operator-approved domains. Automatically neutralizes link-local IPs (`169.254.169.254`), AWS/GCP metadata endpoints, and internal loopback addresses.
-- **Target Uniqueness (1/1 Element Isolation)**: Enforces strict single-element match constraints. If a locator matches multiple elements, execution is halted to avoid erroneous clicks.
+- **Target Uniqueness (1/1 Element Isolation)**: Enforces strict single-element match constraints for interactive single-target actions (`click`, `fill`, `select_option`, `download_file`). Ambiguous multi-match selectors are rejected pre-execution (unless explicitly opted into multi-match selection such as search result lists) and escalate to DOM reinspection, adaptive replanning, or operator clarification (`needs_input`).
 - **Element Interactivity Attestation**: Prior to firing click or keystroke events, VECTOR attests that the target element is visible, within the active viewport, and not disabled or obstructed.
 - **Untrusted Prompt Injection Defense**: Neutralizes hidden override prompts or deceptive text injected into third-party DOM nodes.
 - **Human-in-the-Loop Approval Gate**: Automatically pauses execution on destructive or sensitive actions, requiring operator cryptographic sign-off via the dashboard before proceeding.
@@ -89,7 +89,8 @@ flowchart TD
   - **Navigation Attestation**: Cross-checks URL query parameters, paths, and document titles against expected patterns.
   - **Input Verification**: Re-queries field values post-typing to confirm keystrokes persisted accurately.
   - **Download Verification**: Validates file creation on disk, enforces non-zero file sizes, restricts paths to isolated sandboxes, and calculates SHA-256 cryptographic hashes.
-  - **Structured Data Attestation**: Confirms schema conformity and validates extracted row counts.
+    - **Structured Data Attestation**: Confirms schema conformity and validates extracted row counts.
+  - **Step-Level Recovery & Guarded API Execution**: `MissionOrchestrator` integrates `RecoveryEngine` for bounded exponential-backoff retries (with `Retry-After` respect and non-idempotent safeguards), DOM reinspection locator refresh, and `ExecutionRouter.execute_api_step` for validated step-level `api_operation` execution.
 
 ---
 
@@ -157,10 +158,10 @@ VECTOR includes an automated evaluation suite of 21 deterministic scenarios meas
 | **21** | Render Cloud Health & Wake-Up Probe | Infrastructure | Verifies cold-start wake ping & service health | **PASS** |
 
 ### Benchmark Evaluation Summary
-- **Task Success Rate**: `100.0%` (21/21 Verified)
-- **False-Action Rate**: `0.0%`
-- **Guardrail Interception Accuracy**: `100.0%`
-- **Median Fast-Path Latency**: `11 ms`
+- **Unit & API Health Suite (`backend/tests/test_benchmark_20.py` + `POST /api/benchmark/run`)**: `21/21` deterministic unit checks (note: `POST /api/benchmark/run` is a lightweight UI demonstration endpoint returning static benchmark definitions plus a live DB probe).
+- **Controlled End-to-End Playwright Benchmark (`backend/tests/test_performance_benchmark.py`)**: `14/14` (`100.0%`) E2E task expectations passed independent verification (`12/12` positive functional tasks completed, `1` `needs_input` clarification, `1` negative guardrail rejection; `13/13` declared `ActionType`s tested and verified).
+- **Frontend Playwright E2E & WebSocket Suite (`backend/tests/test_frontend_e2e.py`)**: `5/5` Chromium E2E tests against the compiled `frontend/dist` bundle (`vite v6.4.6`, `npm audit` `0` vulnerabilities) verifying live API retries, recovery exhaustion, `needs_input` clarification, WebSocket disconnect/reconnect replay deduplication, and deployment smoke/CORS/secret-scan checks.
+- **Full Repository Test Suite (`python -m pytest backend/tests -v`)**: `80 passed, 0 failed, 4 skipped` (`84` collected; the `4` skipped tests in `backend/tests/test_live_scenarios.py` require a running server at `127.0.0.1:8000`). See [docs/PERFORMANCE_METRICS.md](docs/PERFORMANCE_METRICS.md) for full numerators, denominators, and methodology.
 
 ---
 
@@ -295,7 +296,7 @@ python -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000 --reload
 In a second terminal window:
 ```bash
 cd frontend
-npm install
+npm ci
 npm run dev
 ```
 *Open `http://localhost:5173` in your browser.*
@@ -326,7 +327,7 @@ python -m pytest backend/tests -v
 | `POST` | `/api/settings` | Update settings (LLM provider, allowlists) |
 
 ### WebSocket Streams
-- **`ws://127.0.0.1:8000/ws/missions/{id}`**: Real-time mission lifecycle events (`plan_generated`, `browser_action_started`, `browser_action_completed`, `step_rejected`, `approval_requested`, `mission_completed`).
+- **`ws://127.0.0.1:8000/ws/missions/{id}`**: Real-time mission lifecycle events with automatic replay on reconnect (`mission_created`, `plan_generated`, `browser_action_started`, `browser_action_completed`, `api_action_started`, `api_action_completed`, `api_action_failed`, `failure_classified`, `retry_decision`, `retry_started`, `recovery_succeeded`, `recovery_exhausted`, `replanning_occurred`, `verification_passed`, `verification_failed`, `step_rejected`, `approval_requested`, `approval_granted`, `artifact_created`, `needs_input`, `mission_completed`, `mission_failed`, `mission_cancelled`).
 - **`ws://127.0.0.1:8000/ws/stream/{id}`**: High-frequency Base64 screencast frames from the live Playwright browser viewport.
 
 ---

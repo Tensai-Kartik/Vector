@@ -10,7 +10,7 @@ import { BenchmarkModal } from './components/BenchmarkModal';
 import { api, TabPreviewData } from './services/api';
 import { getApiBaseUrl } from './config';
 import { MissionSocketClient } from './services/websocket';
-import { MissionData, MissionEvent, MissionStepState, ExecutionReport } from './types';
+import { MissionEvent, MissionStepState, ExecutionReport } from './types';
 import {
   AUDIO_FILE_REGEX,
   FolderPermissionState,
@@ -205,6 +205,7 @@ export const App: React.FC = () => {
   // WebSocket client & poll timer
   const socketClientRef = useRef<MissionSocketClient | null>(null);
   const pollIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const activeMissionIdRef = useRef<string | null>(null);
 
   useEffect(() => {
     let isMounted = true;
@@ -287,6 +288,7 @@ export const App: React.FC = () => {
     chrome_target_mode?: 'tab' | 'window';
   }) => {
     // Clean up any previous mission listeners/timers
+    activeMissionIdRef.current = null;
     if (pollIntervalRef.current) {
       clearInterval(pollIntervalRef.current);
       pollIntervalRef.current = null;
@@ -436,46 +438,91 @@ export const App: React.FC = () => {
       });
 
       const mId = res.mission_id;
+      activeMissionIdRef.current = mId;
       setActiveMissionId(mId);
+
+      interface RawStepPayload {
+        step_id: string;
+        action_type: string;
+        intent: string;
+        target_description?: string;
+        target_locator_value?: string;
+        input_value?: string;
+      }
+
+      const mergeServerSteps = (prev: MissionStepState[], incoming: MissionStepState[]): MissionStepState[] => {
+        const prevMap = new Map(prev.map((p) => [p.step_id, p]));
+        return incoming.map((step) => {
+          const prior = prevMap.get(step.step_id);
+          if (!prior) return step;
+          return {
+            ...prior,
+            ...step,
+            execution_method: step.execution_method ?? prior.execution_method,
+            failure_classification: step.failure_classification ?? prior.failure_classification,
+            original_locator_value: step.original_locator_value ?? prior.original_locator_value,
+          };
+        });
+      };
+
+      const toPendingStep = (s: RawStepPayload): MissionStepState => ({
+        step_id: s.step_id,
+        action_type: s.action_type,
+        intent: s.intent,
+        target_description: s.target_description,
+        target_locator_value: s.target_locator_value,
+        input_value: s.input_value,
+        status: 'pending',
+        retry_count: 0,
+      });
 
       // Connect WebSockets for events & screencast stream
       socketClientRef.current?.connectEvents(mId, (event: MissionEvent) => {
+        if (activeMissionIdRef.current !== mId) return;
+        if (event.mission_id && event.mission_id !== mId) return;
+
         setEvents((prev) => mergeUniqueEvents(prev, [event]));
 
-        if (event.event_type === 'plan_generated' && event.details?.steps) {
-          const parsedSteps = event.details.steps.map((s: any) => ({
-            step_id: s.step_id,
-            action_type: s.action_type,
-            intent: s.intent,
-            target_description: s.target_description,
-            target_locator_value: s.target_locator_value,
-            input_value: s.input_value,
-            status: 'pending',
-          }));
-          setSteps(parsedSteps);
-          setMissionStatus('running');
+        if (event.event_type === 'plan_generated' && Array.isArray(event.details?.steps)) {
+          const parsedSteps: MissionStepState[] = (event.details.steps as RawStepPayload[]).map(toPendingStep);
+          setSteps((prev) => {
+            if (prev.length === 0) return parsedSteps;
+            const existingById = new Map(prev.map((step) => [step.step_id, step]));
+            return parsedSteps.map((step) => existingById.get(step.step_id) ?? step);
+          });
+          setMissionStatus((prev) =>
+            prev === 'ready' || prev === 'queued' || prev === 'planning' || prev === 'inspecting'
+              ? 'running'
+              : prev
+          );
 
-          const firstNav = event.details.steps.find((s: any) => s.action_type === 'navigate');
+          const firstNav = (event.details.steps as RawStepPayload[]).find((s) => s.action_type === 'navigate');
           if (firstNav?.input_value) {
-            setCurrentUrl(firstNav.input_value);
+            setCurrentUrl((prevUrl) => (prevUrl === 'about:blank' ? firstNav.input_value! : prevUrl));
           }
         }
 
-        if (event.event_type === 'browser_action_started') {
+        if (event.event_type === 'browser_action_started' || event.event_type === 'api_action_started') {
           setActiveActionIntent(event.message);
           if (event.step_id) {
             setSteps((prev) =>
               prev.map((s) =>
-                s.step_id === event.step_id ? { ...s, status: 'running' } : s
+                s.step_id === event.step_id
+                  ? {
+                    ...s,
+                    status: s.status === 'retrying' ? 'retrying' : 'running',
+                    execution_method: event.event_type === 'api_action_started' ? 'api' : 'browser',
+                  }
+                  : s
               )
             );
             setSelectedStepId(event.step_id);
           }
         }
 
-        if (event.event_type === 'browser_action_completed') {
+        if (event.event_type === 'browser_action_completed' || event.event_type === 'api_action_completed') {
           if (event.details?.final_url) {
-            setCurrentUrl(event.details.final_url);
+            setCurrentUrl(String(event.details.final_url));
           }
           if (event.step_id) {
             setSteps((prev) =>
@@ -484,13 +531,129 @@ export const App: React.FC = () => {
                   ? {
                     ...s,
                     status: 'completed',
+                    execution_method: event.event_type === 'api_action_completed' ? 'api' : s.execution_method,
                     verification_status: 'passed',
                     verification_evidence: event.details?.evidence,
+                    error_message: undefined,
                   }
                   : s
               )
             );
           }
+        }
+
+        if (event.event_type === 'failure_classified' && event.step_id) {
+          const classification =
+            typeof event.details?.failure_classification === 'string'
+              ? event.details.failure_classification
+              : typeof event.details?.classification === 'string'
+                ? event.details.classification
+                : typeof event.details?.failure_class === 'string'
+                  ? event.details.failure_class
+                  : undefined;
+          setSteps((prev) =>
+            prev.map((s) =>
+              s.step_id === event.step_id
+                ? {
+                  ...s,
+                  failure_classification: classification || s.failure_classification,
+                  error_message: event.message || s.error_message,
+                }
+                : s
+            )
+          );
+        }
+
+        if (event.event_type === 'retry_decision' && event.step_id) {
+          const shouldRetry = Boolean(
+            event.details?.eligible ?? event.details?.should_retry ?? event.details?.retryable
+          );
+          const classification =
+            typeof event.details?.failure_classification === 'string'
+              ? event.details.failure_classification
+              : typeof event.details?.classification === 'string'
+                ? event.details.classification
+                : undefined;
+          setSteps((prev) =>
+            prev.map((s) =>
+              s.step_id === event.step_id
+                ? {
+                  ...s,
+                  status: shouldRetry ? 'retrying' : s.status,
+                  failure_classification: classification || s.failure_classification,
+                }
+                : s
+            )
+          );
+        }
+
+        if (event.event_type === 'retry_started' && event.step_id) {
+          setActiveActionIntent(event.message);
+          setMissionStatus((prev) =>
+            prev === 'completed' || prev === 'failed' || prev === 'cancelled' || prev === 'needs_input'
+              ? prev
+              : 'retrying'
+          );
+          setSteps((prev) =>
+            prev.map((s) =>
+              s.step_id === event.step_id
+                ? {
+                  ...s,
+                  status: 'retrying',
+                  retry_count: typeof event.details?.attempt === 'number' ? event.details.attempt : (s.retry_count || 0) + 1,
+                  original_locator_value:
+                    s.original_locator_value ||
+                    (typeof event.details?.original_locator === 'string' ? event.details.original_locator : undefined),
+                  target_locator_value:
+                    typeof event.details?.refreshed_locator === 'string'
+                      ? event.details.refreshed_locator
+                      : s.target_locator_value,
+                }
+                : s
+            )
+          );
+          setSelectedStepId(event.step_id);
+        }
+
+        if (event.event_type === 'recovery_succeeded' && event.step_id) {
+          setMissionStatus((prev) => (prev === 'retrying' ? 'running' : prev));
+          setSteps((prev) =>
+            prev.map((s) =>
+              s.step_id === event.step_id
+                ? {
+                  ...s,
+                  status: 'completed',
+                  verification_status: 'passed',
+                  verification_evidence: event.details?.evidence ?? s.verification_evidence,
+                  target_locator_value:
+                    typeof event.details?.refreshed_locator === 'string'
+                      ? event.details.refreshed_locator
+                      : s.target_locator_value,
+                  error_message: undefined,
+                }
+                : s
+            )
+          );
+        }
+
+        if (event.event_type === 'recovery_exhausted' && event.step_id) {
+          setSteps((prev) =>
+            prev.map((s) =>
+              s.step_id === event.step_id
+                ? {
+                  ...s,
+                  status: 'failed',
+                  error_message: event.message,
+                  failure_classification:
+                    typeof event.details?.failure_classification === 'string'
+                      ? event.details.failure_classification
+                      : typeof event.details?.classification === 'string'
+                        ? event.details.classification
+                        : s.failure_classification,
+                }
+                : s
+            )
+          );
         }
 
         if (event.event_type === 'step_rejected') {
@@ -520,33 +683,33 @@ export const App: React.FC = () => {
         }
 
         if (event.event_type === 'artifact_created' && event.details) {
-          setArtifacts((prev) => [...prev, event.details]);
+          setArtifacts((prev) => {
+            const incoming = event.details as { artifact_id?: string; filename?: string; created_at?: string };
+            const key = incoming.artifact_id || `${incoming.filename || ''}-${incoming.created_at || ''}`;
+            if (prev.some((existing) => (existing.artifact_id || `${existing.filename || ''}-${existing.created_at || ''}`) === key)) {
+              return prev;
+            }
+            return [...prev, event.details];
+          });
         }
 
         if (event.event_type === 'replanning_occurred' && Array.isArray(event.details?.steps) && event.details.steps.length > 0) {
-          const recSteps: MissionStepState[] = event.details.steps.map((s: any) => ({
-            step_id: s.step_id,
-            action_type: s.action_type,
-            intent: s.intent,
-            target_description: s.target_description,
-            target_locator_value: s.target_locator_value,
-            input_value: s.input_value,
-            status: 'pending',
-            retry_count: 0,
-          }));
+          const recSteps: MissionStepState[] = (event.details.steps as RawStepPayload[]).map(toPendingStep);
           setSteps((prev) => {
             const kept = event.details?.replaced_tail
               ? prev
                 .filter((p) => p.status === 'completed' || p.status === 'skipped' || p.status === 'failed' || p.status === 'rejected' || p.step_id === event.step_id)
                 .map((p) => (p.step_id === event.step_id ? { ...p, status: 'skipped' as const } : p))
               : prev;
-            return [...kept, ...recSteps];
+            const keptIds = new Set(kept.map((step) => step.step_id));
+            const uniqueNew = recSteps.filter((step) => !keptIds.has(step.step_id));
+            return [...kept, ...uniqueNew];
           });
         }
 
-        if (event.event_type === 'verification_failed' || event.event_type === 'needs_input') {
+        if (event.event_type === 'verification_failed' || event.event_type === 'api_action_failed' || event.event_type === 'needs_input') {
           if (event.details?.final_url) {
-            setCurrentUrl(event.details.final_url);
+            setCurrentUrl(String(event.details.final_url));
           }
           if (event.step_id) {
             setSteps((prev) =>
@@ -555,6 +718,7 @@ export const App: React.FC = () => {
                   ? {
                     ...s,
                     status: 'failed',
+                    execution_method: event.event_type === 'api_action_failed' ? 'api' : s.execution_method,
                     error_message: event.message,
                   }
                   : s
@@ -568,7 +732,7 @@ export const App: React.FC = () => {
               setNeedsInputAction('local_media_picker');
             }
             if (event.details && (event.details.total_steps !== undefined || event.details.verdict)) {
-              setReport(event.details as any as ExecutionReport);
+              setReport(event.details as unknown as ExecutionReport);
               if (event.details.extracted_records) {
                 setExtractedData(event.details.extracted_records);
               }
@@ -582,10 +746,10 @@ export const App: React.FC = () => {
           }
           setActiveActionIntent(undefined);
           if (Array.isArray(event.details?.steps) && event.details.steps.length > 0) {
-            setSteps(event.details.steps);
+            setSteps((prev) => mergeServerSteps(prev, event.details.steps as MissionStepState[]));
           }
           if (event.details && (event.details.total_steps !== undefined || event.details.verdict)) {
-            setReport(event.details as any as ExecutionReport);
+            setReport(event.details as unknown as ExecutionReport);
             if (event.details.extracted_records) {
               setExtractedData(event.details.extracted_records);
             }
@@ -594,15 +758,17 @@ export const App: React.FC = () => {
       });
 
       socketClientRef.current?.connectStream(mId, (b64Img: string) => {
+        if (activeMissionIdRef.current !== mId) return;
         setScreencastFrame(b64Img);
       });
 
       // Poll mission state periodically if active
       let consecutiveErrors = 0;
       pollIntervalRef.current = setInterval(async () => {
-        if (!mId) return;
+        if (!mId || activeMissionIdRef.current !== mId) return;
         try {
           const m = await api.getMission(mId);
+          if (activeMissionIdRef.current !== mId) return;
           consecutiveErrors = 0;
 
           if (m.status === 'awaiting_approval') {
@@ -627,7 +793,7 @@ export const App: React.FC = () => {
           }
 
           if (m.steps && m.steps.length > 0) {
-            setSteps(m.steps);
+            setSteps((prev) => mergeServerSteps(prev, m.steps));
           }
           if (m.status === 'completed' || m.status === 'failed' || m.status === 'cancelled' || m.status === 'needs_input') {
             if (pollIntervalRef.current) {
@@ -783,8 +949,8 @@ export const App: React.FC = () => {
                 currentUrl={currentUrl}
                 screencastFrame={screencastFrame}
                 activeAction={activeActionIntent}
-                isConnected={true}
-                isStreaming={missionStatus === 'running'}
+                isConnected={backendStatus === 'online'}
+                isStreaming={missionStatus === 'running' || missionStatus === 'retrying'}
                 onKill={handleCancelMission}
                 localMediaFiles={localMediaFiles}
                 activeLocalMediaIndex={activeLocalMediaIndex}

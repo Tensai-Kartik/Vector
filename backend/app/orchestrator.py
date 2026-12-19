@@ -20,6 +20,9 @@ from app.planner.gemini_planner import GeminiPlanner
 from app.inspector.dom_inspector import DOMInspector
 from app.adapters.router import ExecutionRouter
 from app.executor.playwright_executor import PlaywrightExecutor
+from app.guardrails.safety_gate import SafetyGate
+from app.recovery.engine import RecoveryEngine
+from app.verifier.outcome_verifier import OutcomeVerifier
 from app.config import settings
 from app.utils.youtube_resolver import extract_youtube_query, resolve_youtube_top_video
 
@@ -60,6 +63,42 @@ class MissionOrchestrator:
         if self.broadcast_fn:
             await self.broadcast_fn(mission_id, event_payload)
         return event
+
+    @staticmethod
+    def _sanitize_step_dict(step: ActionStep) -> Dict[str, Any]:
+        import json as _json
+        d = step.model_dump()
+        meta = dict(d.get("metadata") or {})
+        if "headers" in meta and isinstance(meta["headers"], dict):
+            meta["headers"] = SafetyGate.redact_headers(meta["headers"])
+        for k in list(meta.keys()):
+            if any(tok in str(k).lower() for tok in ("token", "secret", "password", "auth", "api_key")):
+                meta[k] = "[REDACTED]"
+        if isinstance(meta.get("url"), str):
+            meta["url"] = SafetyGate.redact_url(meta["url"])
+        d["metadata"] = meta
+
+        raw_in = d.get("input_value")
+        if DOMInspector.is_sensitive_name(step.target_locator_value) or DOMInspector.is_sensitive_name(step.target_description):
+            d["input_value"] = "[REDACTED_SENSITIVE]"
+        elif isinstance(raw_in, str) and raw_in.strip().startswith("{"):
+            try:
+                parsed = _json.loads(raw_in)
+                if isinstance(parsed, dict):
+                    if isinstance(parsed.get("headers"), dict):
+                        parsed["headers"] = SafetyGate.redact_headers(parsed["headers"])
+                    if isinstance(parsed.get("url"), str):
+                        parsed["url"] = SafetyGate.redact_url(parsed["url"])
+                    for k in list(parsed.keys()):
+                        if any(tok in str(k).lower() for tok in ("token", "secret", "password", "auth", "api_key")):
+                            parsed[k] = "[REDACTED]"
+                    d["input_value"] = _json.dumps(parsed)
+            except Exception:
+                d["input_value"] = SafetyGate.redact_text_secrets(raw_in)
+        elif isinstance(raw_in, str):
+            red = SafetyGate.redact_url(raw_in) if "://" in raw_in else raw_in
+            d["input_value"] = SafetyGate.redact_text_secrets(red)
+        return d
 
     @staticmethod
     def resolve_planner_config(req: MissionCreateRequest) -> Dict[str, Any]:
@@ -126,12 +165,52 @@ class MissionOrchestrator:
             return
 
         executor: Optional[PlaywrightExecutor] = None
+        is_headed = False
         start_time = datetime.utcnow()
         api_steps_count = 0
         browser_steps_count = 0
         guardrail_rejections = []
         retries_count = 0
         replanning_count = 0
+
+        async def _ensure_browser_executor() -> PlaywrightExecutor:
+            nonlocal executor, is_headed
+            if executor is not None:
+                return executor
+            mission["status"] = "inspecting"
+            await self.emit_event(
+                mission_id=mission_id,
+                event_type="inspection_started",
+                category="browser",
+                message="Launching browser execution environment..."
+            )
+
+            async def on_frame(b64_img):
+                if self.frame_broadcast_fn:
+                    await self.frame_broadcast_fn(mission_id, b64_img)
+
+            is_render = bool(os.getenv("RENDER"))
+            is_headed = (getattr(req, "open_browser_window", True) or not settings.BROWSER_HEADLESS) and not is_render
+            executor = PlaywrightExecutor(
+                frame_callback=on_frame,
+                headless=not is_headed
+            )
+            self.active_executors[mission_id] = executor
+            try:
+                await asyncio.wait_for(executor.initialize(), timeout=90)
+            except Exception as init_err:
+                err_text = f"Browser initialization failed: {init_err}"
+                print(f"[Orchestrator] {err_text}")
+                mission["status"] = "failed"
+                await self.emit_event(
+                    mission_id=mission_id,
+                    event_type="mission_failed",
+                    category="browser",
+                    message=err_text,
+                    details={"error": str(init_err)}
+                )
+                raise RuntimeError(err_text)
+            return executor
 
         try:
             # 1. API-first evaluation: Check if task can be fulfilled entirely via API
@@ -283,44 +362,7 @@ class MissionOrchestrator:
                 )
                 return
 
-            # 2. Browser Automation Pipeline
-            mission["status"] = "inspecting"
-            await self.emit_event(
-                mission_id=mission_id,
-                event_type="inspection_started",
-                category="browser",
-                message="Launching browser execution environment..."
-            )
-
-            # Setup executor with streaming screencast callback
-            async def on_frame(b64_img):
-                if self.frame_broadcast_fn:
-                    await self.frame_broadcast_fn(mission_id, b64_img)
-
-            is_render = bool(os.getenv("RENDER"))
-            # On desktop: launch visible browser window unless explicitly headless or on Render
-            is_headed = (getattr(req, "open_browser_window", True) or not settings.BROWSER_HEADLESS) and not is_render
-            executor = PlaywrightExecutor(
-                frame_callback=on_frame,
-                headless=not is_headed
-            )
-            self.active_executors[mission_id] = executor
-            try:
-                await asyncio.wait_for(executor.initialize(), timeout=90)
-            except Exception as init_err:
-                err_text = f"Browser initialization failed: {init_err}"
-                print(f"[Orchestrator] {err_text}")
-                mission["status"] = "failed"
-                await self.emit_event(
-                    mission_id=mission_id,
-                    event_type="mission_failed",
-                    category="browser",
-                    message=err_text,
-                    details={"error": str(init_err)}
-                )
-                raise RuntimeError(err_text)
-
-            # 3. Planning Phase (Deterministic working model by default; Gemini only when user selects it or deterministic fails)
+            # 2. Planning Phase (Deterministic working model by default; Gemini only when user selects it or deterministic fails)
             mission["status"] = "planning"
             planner_cfg = self.resolve_planner_config(req)
             use_gemini_primary = planner_cfg["use_gemini_primary"]
@@ -389,7 +431,9 @@ class MissionOrchestrator:
             if plan.allowed_domains:
                 mission["allowed_domains"] = list(set(mission["allowed_domains"] + plan.allowed_domains))
 
-            mission["plan_json"] = plan.model_dump()
+            sanitized_plan = plan.model_dump()
+            sanitized_plan["steps"] = [self._sanitize_step_dict(s) for s in plan.steps]
+            mission["plan_json"] = sanitized_plan
             steps_state: List[MissionStepState] = [
                 MissionStepState(
                     step_id=s.step_id,
@@ -397,7 +441,7 @@ class MissionOrchestrator:
                     intent=s.intent,
                     target_description=s.target_description,
                     target_locator_value=s.target_locator_value,
-                    input_value=s.input_value,
+                    input_value="[REDACTED_SENSITIVE]" if (DOMInspector.is_sensitive_name(s.target_locator_value) or DOMInspector.is_sensitive_name(s.target_description)) else s.input_value,
                     status="pending"
                 ) for s in plan.steps
             ]
@@ -409,7 +453,7 @@ class MissionOrchestrator:
                 event_type="plan_generated",
                 category="system",
                 message=f"Plan generated with {len(plan.steps)} structured steps.",
-                details={"reasoning": plan.reasoning, "steps": [s.model_dump() for s in plan.steps]}
+                details={"reasoning": plan.reasoning, "steps": sanitized_plan["steps"]}
             )
 
             # 4. Step-by-Step Execution Loop (with automatic Gemini LLM recovery when deterministic fails)
@@ -451,7 +495,7 @@ class MissionOrchestrator:
                         category="guardrail",
                         message=approval_msg,
                         step_id=step.step_id,
-                        details={"step": step.model_dump(), "is_local_access": is_local_access}
+                        details={"step": self._sanitize_step_dict(step), "is_local_access": is_local_access}
                     )
                     # Wait for approval or cancel
                     while not mission.get("approval_granted") and not mission.get("cancelled"):
@@ -470,28 +514,56 @@ class MissionOrchestrator:
                 current_step_dict = next((s for s in mission["steps"] if s["step_id"] == step.step_id), None)
                 if current_step_dict:
                     current_step_dict["status"] = "running"
-                    current_step_dict["start_time"] = datetime.utcnow().isoformat()
+                    if not current_step_dict.get("start_time"):
+                        current_step_dict["start_time"] = datetime.utcnow().isoformat()
 
-                await self.emit_event(
-                    mission_id=mission_id,
-                    event_type="browser_action_started",
-                    category="browser",
-                    message=f"Executing: {step.intent}",
-                    step_id=step.step_id,
-                    details={"action_type": step.action_type, "target": step.target_locator_value}
-                )
-
-                # Execute action
-                res = await executor.execute_step(
-                    step=step,
-                    mission_id=mission_id,
-                    allowed_domains=mission["allowed_domains"],
-                    demo_mode=req.demo_mode,
-                    approval_granted=mission.get("approval_granted", False) or not req.require_approval_for_high_risk,
-                    require_approval_for_high_risk=req.require_approval_for_high_risk
-                )
-
-                browser_steps_count += 1
+                is_api_step = (step.action_type == "api_operation")
+                if is_api_step:
+                    if current_step_dict:
+                        current_step_dict["execution_method"] = "api"
+                    api_spec = SafetyGate.parse_api_step_spec(step)
+                    await self.emit_event(
+                        mission_id=mission_id,
+                        event_type="api_action_started",
+                        category="api",
+                        message=f"Executing API operation: {step.intent}",
+                        step_id=step.step_id,
+                        details={
+                            "action_type": step.action_type,
+                            "method": api_spec["method"],
+                            "url": SafetyGate.redact_url(api_spec["url"]),
+                            "headers": SafetyGate.redact_headers(api_spec["headers"]),
+                        },
+                    )
+                    res = await ExecutionRouter.execute_api_step(
+                        step=step,
+                        allowed_domains=mission["allowed_domains"],
+                        demo_mode=req.demo_mode,
+                        approval_granted=mission.get("approval_granted", False) or not req.require_approval_for_high_risk,
+                        require_approval_for_high_risk=req.require_approval_for_high_risk,
+                    )
+                    api_steps_count += 1
+                else:
+                    if current_step_dict:
+                        current_step_dict["execution_method"] = "browser"
+                    active_exec = await _ensure_browser_executor()
+                    await self.emit_event(
+                        mission_id=mission_id,
+                        event_type="browser_action_started",
+                        category="browser",
+                        message=f"Executing: {step.intent}",
+                        step_id=step.step_id,
+                        details={"action_type": step.action_type, "target": step.target_locator_value}
+                    )
+                    res = await active_exec.execute_step(
+                        step=step,
+                        mission_id=mission_id,
+                        allowed_domains=mission["allowed_domains"],
+                        demo_mode=req.demo_mode,
+                        approval_granted=mission.get("approval_granted", False) or not req.require_approval_for_high_risk,
+                        require_approval_for_high_risk=req.require_approval_for_high_risk
+                    )
+                    browser_steps_count += 1
 
                 current_url = None
                 if executor and executor.page:
@@ -501,48 +573,70 @@ class MissionOrchestrator:
                     except Exception:
                         pass
 
-                # Validation failure (defer hard rejection when CAPTCHA-gated or recoverable via Gemini standby)
-                if res.get("status") == "rejected" and not res.get("captcha_blocked") and not (
-                    res.get("requires_replanning")
-                    and not used_gemini_for_plan
-                    and llm_ready
-                    and not req.demo_mode
-                    and replanning_count == 0
+                # Uncertain outcome recheck for non-idempotent operations whose response timed out/lost
+                if (
+                    not res.get("success")
+                    and res.get("outcome_uncertain")
+                    and not is_api_step
+                    and executor
+                    and executor.page
+                    and step.verification_method not in ("none", None)
                 ):
-                    guardrail_rejections.append({
-                        "step_id": step.step_id,
-                        "intent": step.intent,
-                        "error": res.get("error"),
-                        "validation": res.get("validation")
-                    })
-                    if current_step_dict:
-                        current_step_dict["status"] = "rejected"
-                        current_step_dict["validation_message"] = res.get("error")
-
-                    await self.emit_event(
-                        mission_id=mission_id,
-                        event_type="step_rejected",
-                        category="guardrail",
-                        message=f"Pre-execution guardrail REJECTED step: {res.get('error')}",
-                        step_id=step.step_id,
-                        details=res
-                    )
-                    # If guardrail rejects, stop safely
-                    mission["status"] = "failed"
-                    break
+                    try:
+                        recheck = await OutcomeVerifier.verify_step_outcome(step=step, page=executor.page)
+                        if recheck.get("verified"):
+                            res = {
+                                "success": True,
+                                "status": "completed",
+                                "verification": recheck,
+                                "result_data": {"recovered_from_uncertain_outcome": True},
+                            }
+                            await self.emit_event(
+                                mission_id=mission_id,
+                                event_type="recovery_succeeded",
+                                category="recovery",
+                                step_id=step.step_id,
+                                message="Outcome recheck confirmed non-idempotent action succeeded despite lost response.",
+                                details={"original_step_id": step.step_id, "recovery_strategy": "outcome_recheck"},
+                            )
+                    except Exception:
+                        pass
 
                 # Success handling
                 if res.get("success"):
+                    step_retry_count = current_step_dict.get("retry_count", 0) if current_step_dict else 0
                     if current_step_dict:
                         current_step_dict["status"] = "completed"
                         current_step_dict["verification_status"] = "passed"
                         current_step_dict["verification_evidence"] = res.get("verification", {}).get("evidence")
                         current_step_dict["end_time"] = datetime.utcnow().isoformat()
 
-                    # Check for extracted records
+                    if step_retry_count > 0 or step.step_id.startswith("rec_"):
+                        await self.emit_event(
+                            mission_id=mission_id,
+                            event_type="recovery_succeeded",
+                            category="recovery",
+                            step_id=step.step_id,
+                            message=f"Recovery succeeded for step '{step.step_id}' after {step_retry_count} retry attempt(s).",
+                            details={
+                                "original_step_id": step.step_id,
+                                "retry_count": step_retry_count,
+                                "replanning_count": replanning_count,
+                                "original_locator": current_step_dict.get("original_locator_value") if current_step_dict else None,
+                                "active_locator": step.target_locator_value,
+                            },
+                        )
+
+                    # Check for extracted records or API payload data
                     if step.action_type == "extract_records":
                         records = res.get("result_data", {}).get("records", [])
                         mission["extracted_data"].extend(records)
+                    elif is_api_step:
+                        api_data = (res.get("result_data") or {}).get("data")
+                        if isinstance(api_data, list):
+                            mission["extracted_data"].extend(api_data)
+                        elif isinstance(api_data, dict):
+                            mission["extracted_data"].append(api_data)
 
                     # Check for created artifact
                     if res.get("artifact_path"):
@@ -576,14 +670,32 @@ class MissionOrchestrator:
                     if current_url:
                         completion_details["final_url"] = current_url
 
-                    await self.emit_event(
-                        mission_id=mission_id,
-                        event_type="browser_action_completed",
-                        category="browser",
-                        message=f"Step completed and postconditions verified: {step.intent}",
-                        step_id=step.step_id,
-                        details=completion_details
-                    )
+                    if is_api_step:
+                        await self.emit_event(
+                            mission_id=mission_id,
+                            event_type="api_action_completed",
+                            category="api",
+                            message=f"API step completed and verified: {step.intent}",
+                            step_id=step.step_id,
+                            details=completion_details,
+                        )
+                        await self.emit_event(
+                            mission_id=mission_id,
+                            event_type="verification_passed",
+                            category="verification",
+                            message=f"API postconditions verified for step '{step.step_id}'.",
+                            step_id=step.step_id,
+                            details=completion_details,
+                        )
+                    else:
+                        await self.emit_event(
+                            mission_id=mission_id,
+                            event_type="browser_action_completed",
+                            category="browser",
+                            message=f"Step completed and postconditions verified: {step.intent}",
+                            step_id=step.step_id,
+                            details=completion_details
+                        )
                     if is_headed and executor:
                         executor.bring_to_foreground()
 
@@ -599,7 +711,7 @@ class MissionOrchestrator:
                         mission["status"] = "needs_input"
                         break
                 else:
-                    # Step failed postcondition or action execution
+                    # Step failed guardrail validation, execution, or postcondition verification
                     v_info = res.get("verification") or {}
                     r_data = res.get("result_data") or {}
                     gate = (
@@ -611,11 +723,11 @@ class MissionOrchestrator:
                     )
                     is_captcha_gate = bool(res.get("captcha_blocked") or v_info.get("captcha_blocked") or gate.get("blocked"))
 
-                    error_description = (
+                    error_description = SafetyGate.redact_text_secrets(
                         res.get("error") or
                         v_info.get("error") or
                         f"Postcondition verification failed for strategy '{v_info.get('strategy', 'unknown')}'"
-                    )
+                    ) or "Step execution failed."
                     if current_step_dict:
                         current_step_dict["status"] = "failed"
                         current_step_dict["error_message"] = error_description
@@ -625,6 +737,17 @@ class MissionOrchestrator:
                     if current_url:
                         failure_details["final_url"] = current_url
 
+                    if is_api_step:
+                        await self.emit_event(
+                            mission_id=mission_id,
+                            event_type="api_action_failed",
+                            category="api",
+                            message=f"API step failed: {error_description}",
+                            step_id=step.step_id,
+                            details={"http_status": res.get("http_status"), "error": error_description},
+                        )
+
+                    # 1. Never retry or bypass CAPTCHA/anti-bot gates
                     if is_captcha_gate:
                         mission["captcha_blocked"] = True
                         mission["needs_input_reason"] = error_description
@@ -636,7 +759,168 @@ class MissionOrchestrator:
                         mission["status"] = "needs_input"
                         break
 
-                    # Fast non-CAPTCHA YouTube recovery: if desktop /results hydration stalled, resolve top watch?v= via HTTP
+                    # 2. Classify failure and evaluate RecoveryEngine retry eligibility
+                    step_retry_attempts = current_step_dict.get("retry_count", 0) if current_step_dict else 0
+                    fail_class = res.get("failure_classification") or RecoveryEngine.classify_failure(
+                        step,
+                        error_description,
+                        status_code=res.get("http_status"),
+                        ambiguity_detected=bool(res.get("ambiguity_detected")),
+                    )
+                    if current_step_dict:
+                        current_step_dict["failure_classification"] = fail_class
+
+                    await self.emit_event(
+                        mission_id=mission_id,
+                        event_type="failure_classified",
+                        category="recovery",
+                        step_id=step.step_id,
+                        message=f"Classified failure for '{step.step_id}' as '{fail_class}'.",
+                        details={
+                            "original_step_id": step.step_id,
+                            "failure_classification": fail_class,
+                            "http_status": res.get("http_status"),
+                            "error": error_description,
+                        },
+                    )
+
+                    # Hard non-recoverable guardrail rejections (SSRF, allowlist, prompt injection, invalid URL, unsupported method, missing locator string)
+                    hard_guardrail_reject = (
+                        res.get("status") == "rejected"
+                        and not res.get("requires_replanning")
+                        and not res.get("ambiguity_detected")
+                    )
+
+                    api_method = SafetyGate.parse_api_step_spec(step)["method"] if is_api_step else None
+                    can_retry, retry_reason = (False, "Guardrail policy violation is non-retryable.") if hard_guardrail_reject else RecoveryEngine.is_safe_to_retry(
+                        step=step,
+                        current_retries=step_retry_attempts,
+                        failure_class=fail_class,
+                        method=api_method,
+                        outcome_uncertain=bool(res.get("outcome_uncertain")),
+                    )
+                    await self.emit_event(
+                        mission_id=mission_id,
+                        event_type="retry_decision",
+                        category="recovery",
+                        step_id=step.step_id,
+                        message=retry_reason,
+                        details={
+                            "original_step_id": step.step_id,
+                            "eligible": can_retry,
+                            "failure_classification": fail_class,
+                            "attempt": step_retry_attempts,
+                            "max_retries": step.retry_policy,
+                        },
+                    )
+
+                    if can_retry:
+                        backoff_s = RecoveryEngine.compute_backoff_seconds(
+                            attempt=step_retry_attempts,
+                            retry_after=res.get("retry_after_seconds"),
+                        )
+                        next_attempt = step_retry_attempts + 1
+                        if current_step_dict:
+                            current_step_dict["retry_count"] = next_attempt
+                            current_step_dict["status"] = "retrying"
+                        retries_count += 1
+                        Database.save_mission(mission)
+                        await self.emit_event(
+                            mission_id=mission_id,
+                            event_type="retry_started",
+                            category="recovery",
+                            step_id=step.step_id,
+                            message=f"Retrying step '{step.step_id}' (attempt {next_attempt}/{step.retry_policy}) after {backoff_s:.2f}s backoff ({fail_class}).",
+                            details={
+                                "original_step_id": step.step_id,
+                                "attempt": next_attempt,
+                                "max_retries": step.retry_policy,
+                                "backoff_seconds": backoff_s,
+                                "failure_classification": fail_class,
+                                "recovery_strategy": "bounded_step_retry",
+                            },
+                        )
+                        await asyncio.sleep(backoff_s)
+                        continue
+
+                    # 3. Stale locator / ambiguous selector DOM reinspection recovery
+                    page_obs = None
+                    locator_ambiguous = bool(res.get("ambiguity_detected"))
+                    if (
+                        not hard_guardrail_reject
+                        and not is_api_step
+                        and executor
+                        and executor.page
+                        and fail_class in ("selector_not_found", "stale_context", "ambiguous_selector")
+                        and step.action_type in ("click", "fill", "select_option", "download_file")
+                        and step_retry_attempts < max(0, min(int(step.retry_policy), 3))
+                    ):
+                        await self.emit_event(
+                            mission_id=mission_id,
+                            event_type="inspection_started",
+                            category="recovery",
+                            step_id=step.step_id,
+                            message=f"Reinspecting live DOM at '{current_url}' for step '{step.step_id}' ({fail_class}).",
+                            details={"original_step_id": step.step_id, "url": current_url},
+                        )
+                        try:
+                            page_obs = await DOMInspector.inspect_page(executor.page)
+                        except Exception:
+                            page_obs = None
+
+                        await self.emit_event(
+                            mission_id=mission_id,
+                            event_type="inspection_completed",
+                            category="recovery",
+                            step_id=step.step_id,
+                            message=(
+                                f"DOM reinspection sampled {page_obs.total_elements_sampled} element(s)."
+                                if page_obs
+                                else "DOM reinspection returned no live page observation."
+                            ),
+                            details={
+                                "original_step_id": step.step_id,
+                                "url": page_obs.url if page_obs else current_url,
+                                "elements_sampled": page_obs.total_elements_sampled if page_obs else 0,
+                            },
+                        )
+
+                        if page_obs is not None and not locator_ambiguous:
+                            resolution = RecoveryEngine.resolve_stale_locator(step, page_obs)
+                            if resolution["resolved"] and resolution["new_locator"]:
+                                orig_loc = step.target_locator_value
+                                refreshed_loc = resolution["new_locator"]
+                                refreshed_step = step.model_copy(update={"target_locator_value": refreshed_loc})
+                                step_queue[step_idx] = refreshed_step
+                                next_attempt = step_retry_attempts + 1
+                                if current_step_dict:
+                                    current_step_dict["original_locator_value"] = orig_loc
+                                    current_step_dict["target_locator_value"] = refreshed_loc
+                                    current_step_dict["retry_count"] = next_attempt
+                                    current_step_dict["status"] = "retrying"
+                                retries_count += 1
+                                Database.save_mission(mission)
+                                await self.emit_event(
+                                    mission_id=mission_id,
+                                    event_type="retry_started",
+                                    category="recovery",
+                                    step_id=step.step_id,
+                                    message=f"Resolved stale locator '{orig_loc}' -> '{refreshed_loc}'. Revalidating and retrying step.",
+                                    details={
+                                        "original_step_id": step.step_id,
+                                        "attempt": next_attempt,
+                                        "recovery_strategy": "dom_reinspection_locator_refresh",
+                                        "original_locator": orig_loc,
+                                        "refreshed_locator": refreshed_loc,
+                                        "reason": resolution["reason"],
+                                    },
+                                )
+                                continue
+                            if resolution["ambiguous"]:
+                                locator_ambiguous = True
+                                error_description = resolution["reason"]
+
+                    # 4. Fast non-CAPTCHA YouTube recovery: if desktop /results hydration stalled, resolve top watch?v= via HTTP
                     if (
                         "youtube.com/results" in (current_url or "").lower()
                         and replanning_count == 0
@@ -707,20 +991,27 @@ class MissionOrchestrator:
                             step_idx += 1
                             continue
 
-                    # If Deterministic Planner hit a non-CAPTCHA runtime failure and Gemini API key is configured,
-                    # automatically inspect the live DOM and ask GeminiPlanner to replan recovery steps.
+                    # 5. Adaptive Gemini LLM replanning when deterministic step fails & Gemini is configured
                     if (
-                        not used_gemini_for_plan
+                        not hard_guardrail_reject
+                        and not used_gemini_for_plan
                         and llm_ready
                         and not req.demo_mode
                         and replanning_count == 0
                     ):
-                        page_obs = None
-                        if executor and executor.page:
+                        if page_obs is None and executor and executor.page:
                             try:
                                 page_obs = await DOMInspector.inspect_page(executor.page)
                             except Exception:
                                 page_obs = None
+                        completed_summary = [
+                            f"{s['step_id']}({s['action_type']}): {s['intent']}"
+                            for s in mission["steps"]
+                            if s.get("status") == "completed"
+                        ]
+                        replan_reason = error_description
+                        if completed_summary:
+                            replan_reason = f"{error_description} | Completed steps: {', '.join(completed_summary)}"
                         try:
                             await self.emit_event(
                                 mission_id=mission_id,
@@ -731,11 +1022,12 @@ class MissionOrchestrator:
                                     f"Deterministic step '{step.step_id}' failed ({error_description}). "
                                     "Invoking Gemini LLM for adaptive recovery..."
                                 ),
+                                details={"original_step_id": step.step_id, "completed_steps": completed_summary},
                             )
                             recovery_plan = await GeminiPlanner().replan_on_failure(
                                 task=req.task,
                                 failed_step_id=step.step_id,
-                                failure_reason=error_description,
+                                failure_reason=replan_reason,
                                 current_page=page_obs,
                                 allowed_domains=mission["allowed_domains"],
                             )
@@ -768,7 +1060,10 @@ class MissionOrchestrator:
                                         f"Recovered via Gemini LLM after error: {error_description}"
                                     )
 
-                                # Replace remaining deterministic steps with Gemini recovery steps
+                                if any(rs.risk_classification in ("high", "critical") or rs.action_type == "request_approval" for rs in normalized_rec_steps):
+                                    mission["approval_granted"] = False
+
+                                # Preserve completed/skipped history and replace remaining tail with recovery steps
                                 mission["steps"] = [
                                     s for s in mission["steps"]
                                     if s["status"] in ("completed", "skipped", "failed", "rejected")
@@ -783,7 +1078,7 @@ class MissionOrchestrator:
                                     category="recovery",
                                     step_id=step.step_id,
                                     message=f"Gemini LLM generated {len(normalized_rec_steps)} recovery step(s).",
-                                    details={"steps": [s.model_dump() for s in normalized_rec_steps], "replaced_tail": True},
+                                    details={"steps": [self._sanitize_step_dict(s) for s in normalized_rec_steps], "replaced_tail": True},
                                 )
                                 step_idx += 1
                                 continue
@@ -795,6 +1090,41 @@ class MissionOrchestrator:
                                 step_id=step.step_id,
                                 message=f"Gemini recovery attempt failed: {llm_rec_err}",
                             )
+
+                    # 6. If target remains ambiguous after reinspection/replanning, stop and ask for clarification
+                    if locator_ambiguous:
+                        mission["needs_input_action"] = "clarify_target"
+                        mission["needs_input_reason"] = (
+                            f"Ambiguous target for step '{step.step_id}': {error_description}. "
+                            "Operator clarification required before interacting."
+                        )
+                        mission["status"] = "needs_input"
+                        await self.emit_event(
+                            mission_id=mission_id,
+                            event_type="needs_input",
+                            category="guardrail",
+                            step_id=step.step_id,
+                            message=mission["needs_input_reason"],
+                            details={"action_required": "clarify_target", "selector": step.target_locator_value},
+                        )
+                        break
+
+                    # 7. Recovery exhausted / non-recoverable terminal failure
+                    if step_retry_attempts > 0 or replanning_count > 0:
+                        await self.emit_event(
+                            mission_id=mission_id,
+                            event_type="recovery_exhausted",
+                            category="recovery",
+                            step_id=step.step_id,
+                            message=f"Recovery exhausted for step '{step.step_id}': {error_description}",
+                            details={
+                                "original_step_id": step.step_id,
+                                "attempts": step_retry_attempts,
+                                "replanning_count": replanning_count,
+                                "failure_classification": fail_class,
+                                "error": error_description,
+                            },
+                        )
 
                     if res.get("status") == "rejected":
                         guardrail_rejections.append({
